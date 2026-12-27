@@ -1088,8 +1088,19 @@ class Expressions extends SubCompiler {
 		}
 	}
 
+	inline function isCppCharType(t: Type): Bool {
+		return switch(Context.follow(t)) {
+			case TInst(clsRef, []): {
+				final cls = clsRef.get();
+				cls.pack.length == 1 && cls.pack[0] == "cxx" && cls.name == "Char";
+			}
+			case _: false;
+		}
+	}
+
 	inline function checkForPrimitiveStringAddition(strExpr: TypedExpr, primExpr: TypedExpr) {
-		return Main.getExprType(strExpr).isString() && Main.getExprType(primExpr).isPrimitive();
+		final primType = Main.getExprType(primExpr);
+		return Main.getExprType(strExpr).isString() && (primType.isPrimitive() || (primType.isCppNumberType() && !isCppCharType(primType)));
 	}
 
 	function unopToCpp(op: Unop, e: TypedExpr, isPostfix: Bool): String {
