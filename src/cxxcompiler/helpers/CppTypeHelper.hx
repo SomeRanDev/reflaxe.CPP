@@ -385,7 +385,22 @@ class CppTypeHelper {
 			return true;
 		}
 
-		return isCppNumberType(t) || t.isBool() || t.isString();
+		if(isCppNumberType(t) || t.isBool() || t.isString()) {
+			return true;
+		}
+
+		return switch(t) {
+			case TAbstract(abRef, _): {
+				final ab = abRef.get();
+				if(ab.hasMeta(":coreType") || ab.name == "Null" || ab.metaIsOverrideMemoryManagement()) {
+					false;
+				} else {
+					final underlying = t.getUnderlyingType();
+					underlying != null && !underlying.equals(t) && isAlwaysValue(underlying);
+				}
+			}
+			case _: false;
+		};
 	}
 
 	/**
