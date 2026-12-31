@@ -1,6 +1,7 @@
 #include "Main.h"
 
 #include <any>
+#include <cmath>
 #include <cstdlib>
 #include <functional>
 #include <iostream>
@@ -169,11 +170,11 @@ void Main::main() {
 
 	float single = 12.32f;
 
-	Main::assert(abs(single - 12.32) < 0.0001, haxe::shared_anon<haxe::PosInfos>("Main"s, "test/unit_testing/tests/BasicSyntax/Main.hx"s, 155, "main"s));
+	Main::assert(std::fabs(single - 12.32) < 0.0001, haxe::shared_anon<haxe::PosInfos>("Main"s, "test/unit_testing/tests/BasicSyntax/Main.hx"s, 155, "main"s));
 
 	float float32 = (float)(12.32f);
 
-	Main::assert(abs(float32 - 12.32) < 0.0001, haxe::shared_anon<haxe::PosInfos>("Main"s, "test/unit_testing/tests/BasicSyntax/Main.hx"s, 159, "main"s));
+	Main::assert(std::fabs(float32 - 12.32) < 0.0001, haxe::shared_anon<haxe::PosInfos>("Main"s, "test/unit_testing/tests/BasicSyntax/Main.hx"s, 159, "main"s));
 
 	int switchNum = 3;
 
