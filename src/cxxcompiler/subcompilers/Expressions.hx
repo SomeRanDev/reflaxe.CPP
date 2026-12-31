@@ -1857,20 +1857,37 @@ class Expressions extends SubCompiler {
 			lengths.get(str.length)?.push(c);
 		}
 
-		var result = "auto __temp = " + cpp + ";\n";
-		result += "switch(" + generateCppForStringLength("__temp") + ") {";
-		for(length => lengthCases in lengths) {
-			result += "\n\tcase " + length + ": {\n";
-			result += compileSwitchAsIfs("__temp", eType, lengthCases, null, false).tab(2);
-			result += "\n\t\tbreak;";
-			result += "\n\t}";
+		if(edef == null) {
+			var result = "auto __temp = " + cpp + ";\n";
+			result += "switch(" + generateCppForStringLength("__temp") + ") {";
+			for(length => lengthCases in lengths) {
+				result += "\n\tcase " + length + ": {\n";
+				result += compileSwitchAsIfs("__temp", eType, lengthCases, null, false).tab(2);
+				result += "\n\t\tbreak;";
+				result += "\n\t}";
+			}
+			result += compileDefaultCase(null);
+			result += "\n}";
+			return result;
 		}
-		result += compileDefaultCase(edef);
-		result += "\n}";
-		return result;
+
+		var inner = "auto __temp = " + cpp + ";\n";
+		inner += "bool __matched = false;\n";
+		inner += "switch(" + generateCppForStringLength("__temp") + ") {";
+		for(length => lengthCases in lengths) {
+			inner += "\n\tcase " + length + ": {\n";
+			inner += compileSwitchAsIfs("__temp", eType, lengthCases, null, false, "__matched = true;\n").tab(2);
+			inner += "\n\t\tbreak;";
+			inner += "\n\t}";
+		}
+		inner += "\n}\n";
+		inner += "if(!__matched) {\n";
+		inner += toIndentedScope(edef);
+		inner += "\n}";
+		return "{\n" + inner.tab() + "\n}";
 	}
 
-	function compileSwitchAsIfs(cpp: String, eType: Type, cases: Array<{values:Array<TypedExpr>, expr:TypedExpr}>, edef: Null<TypedExpr>, initTemp: Bool = true) {
+	function compileSwitchAsIfs(cpp: String, eType: Type, cases: Array<{values:Array<TypedExpr>, expr:TypedExpr}>, edef: Null<TypedExpr>, initTemp: Bool = true, matchPrefix: String = "") {
 		var result = initTemp ? "auto __temp = " + cpp + ";\n" : "";
 		for(i in 0...cases.length) {
 			final c = cases[i];
@@ -1879,6 +1896,9 @@ class Expressions extends SubCompiler {
 				return binopToCpp(OpEq, { expr: TIdent("__temp"), pos: v.pos, t: eType }, v, v.pos);
 			});
 			result += (isFirst ? "" : " else ") + "if(" + compCpp.join(" && ") + ") {\n";
+			if(matchPrefix.length > 0) {
+				result += matchPrefix.tab();
+			}
 			result += toIndentedScope(c.expr);
 			result += "\n}";
 		}
