@@ -26,8 +26,8 @@ extern class Math {
 	@:nativeFunctionCode("std::numeric_limits<double>::quiet_NaN()")
 	static extern function get_NaN(): Float;
 
-	@:include("cstdlib", true)
-	@:native("abs")
+	@:include("cmath", true)
+	@:native("std::fabs")
 	public extern static function abs(v: Float): Float;
 
 	@:include("cmath", true)
