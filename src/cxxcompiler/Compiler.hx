@@ -963,6 +963,42 @@ class Compiler extends reflaxe.DirectToStringCompiler {
 		}
 	}
 
+	/**
+		Compiles an {argX} expression for `@:nativeFunctionCode`.
+		Unwraps nullable arguments (`Null<T>` / `std::optional<T>`) when the
+		declared parameter type is non-nullable.
+	**/
+	public override function compileNFCArgExpression(callExpr: TypedExpr, argExpr: TypedExpr, argIndex: Int, meta: Null<MetaAccess>): String {
+		final argType = getExprType(argExpr);
+		if(argType.isNull() && !argExpr.isNullExpr()) {
+			final expectedType: Null<Type> = switch(getExprType(callExpr)) {
+				case TFun(args, _) if(argIndex >= 0 && argIndex < args.length): args[argIndex].t;
+				case _: switch(callExpr.expr) {
+					case TNew(clsRef, params, _): {
+						final ctor = clsRef.get().constructor;
+						if(ctor != null) {
+							switch(ctor.get().type) {
+								case TFun(args, _) if(argIndex >= 0 && argIndex < args.length):
+									#if macro haxe.macro.TypeTools.applyTypeParameters(args[argIndex].t, clsRef.get().params, params) #else args[argIndex].t #end;
+								case _: null;
+							}
+						} else {
+							null;
+						}
+					}
+					case _: null;
+				}
+			}
+			if(expectedType != null && !expectedType.isNull()) {
+				final compiled = XComp.compileExpressionForType(argExpr, expectedType);
+				if(compiled != null) {
+					return compiled;
+				}
+			}
+		}
+		return compileExpressionOrError(argExpr);
+	}
+
 	// ----------------------------
 	// Compile the start of all namespaces
 	// for the provided module data.
