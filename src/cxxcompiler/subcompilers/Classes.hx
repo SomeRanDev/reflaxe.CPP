@@ -1200,29 +1200,81 @@ class Classes extends SubCompiler {
 	}
 
 	/**
+		Returns `true` if `ctx` can already be called with zero arguments in C++
+		(either zero parameters or every parameter has a C++ default value).
+	**/
+	function isAlreadyDefaultConstructible(ctx: FunctionCompileContext): Bool {
+		for(arg in getArguments(ctx)) {
+			if(arg.getName() == "_" || arg.isFrontOptional() || arg.expr == null) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
 		Generates the default (zero-argument) constructor.
 		
 		This is added using the `@:defaultConstructor` on a class.
 	**/
 	function generateDefaultConstructor(ctx: FunctionCompileContext, topLevel: Bool) {
-		if(hasExtraDefaultConstructor()) {
+		if(hasExtraDefaultConstructor() && !isAlreadyDefaultConstructible(ctx)) {
 			if(topLevel) throw "Impossible"; // Constructors should never be top level
 
 			final superCall = Main.superTypeName != null ? ': ${Main.superTypeName}()' : "";
 			final funcDeclaration = generateHeaderDecl(ctx, ctx.name, ctx.ret, "()", topLevel);
 
+			final ctorArgIds: Map<Int, Bool> = [];
+			for(arg in ctx.f.args) {
+				if(arg.tvar != null) {
+					ctorArgIds.set(arg.tvar.id, true);
+				}
+			}
+
+			function referencesCtorArg(te: TypedExpr): Bool {
+				var found = false;
+				function visit(e: TypedExpr) {
+					if(found) return;
+					switch(e.expr) {
+						case TLocal(v) if(ctorArgIds.exists(v.id)): {
+							found = true;
+							return;
+						}
+						case _:
+					}
+					haxe.macro.TypedExprTools.iter(e, visit);
+				}
+				visit(te);
+				return found;
+			}
+
 			final data = classType.extractPreconstructorFieldAssignments();
-			final cpp = if(data != null) {
+			final defaultExprs: Array<TypedExpr> = [];
+			if(data != null) {
+				for(initExpr in data.expressions) {
+					if(referencesCtorArg(initExpr)) {
+						break;
+					}
+					defaultExprs.push(initExpr);
+				}
+			}
+
+			final cpp = if(data != null && defaultExprs.length > 0) {
 				final e = data.modifiedConstructor;
-				final expr = {
-					expr: TBlock(data.expressions),
+				final defaultFuncData = ctx.f.clone();
+				defaultFuncData.setExpr({
+					expr: TBlock(defaultExprs),
 					pos: e.pos,
 					t: e.t
+				});
+				final preprocessors = Main.options.expressionPreprocessors;
+				if(preprocessors != null) {
+					defaultFuncData.applyPreprocessors(Main, preprocessors);
 				}
 
 				// Do not use callstack for default constructor
 				XComp.pushTrackLines(false);
-				final content = Main.compileClassFuncExpr(expr).tab();
+				final content = Main.compileClassFuncExpr(defaultFuncData.expr.trustMe()).tab();
 				XComp.popTrackLines();
 
 				"{\n" + content + "\n}";
