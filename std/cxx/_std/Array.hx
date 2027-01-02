@@ -158,6 +158,16 @@ extern class Array<T> {
 	@:dontGenerateDynamic
 	private function cppInsert(pos: Dynamic, x: T): Void;
 
+	@:nativeName("back")
+	@:noDiscard(true)
+	@:dontGenerateDynamic
+	private function cppBack(): T;
+
+	@:nativeName("front")
+	@:noDiscard(true)
+	@:dontGenerateDynamic
+	private function cppFront(): T;
+
 	public function resize(len: Int): Void;
 
 	// ----------
@@ -168,7 +178,7 @@ extern class Array<T> {
 	}
 
 	@:runtime public inline function pop(): Null<T> {
-		final result = untyped this.back();
+		final result = this.cppBack();
 		untyped this.pop_back();
 		return result;
 	}
@@ -179,7 +189,7 @@ extern class Array<T> {
 	}
 
 	@:runtime public inline function shift(): Null<T>  {
-		final result = untyped this.front();
+		final result = this.cppFront();
 		untyped this.pop_front();
 		return result;
 	}
