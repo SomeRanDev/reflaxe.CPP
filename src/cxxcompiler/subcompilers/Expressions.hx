@@ -294,7 +294,7 @@ class Expressions extends SubCompiler {
 				result = compileCall(callExpr, el, expr);
 
 				if(topLevel) {
-					result = handleUnused(expr, result, false);
+					result = handleUnused(expr, result, true);
 				}
 			}
 			case TNew(classTypeRef, params, el): {
@@ -315,16 +315,10 @@ class Expressions extends SubCompiler {
 					result = Main.compileExpression(maybeExpr);
 
 					// C++ will complain about an object being created but not assigned,
-					// so wrap with void cast to avoid.
-					final noDiscard = switch(maybeExpr.unwrapParenthesis().expr) {
-						case TNew(_, _, ): true; // constructing is inheritely no discard
-						case _: {
-							final clsField = maybeExpr.getClassField(true);
-							clsField?.hasMeta(Meta.NoDiscard) ?? false;
-						}
-					}
-					if(noDiscard) {
-						result = unusedCpp(result);
+					// so wrap with void cast or drop removable @:noDiscard(true) getters.
+					result = switch(maybeExpr.unwrapParenthesis().expr) {
+						case TNew(_, _, _): unusedCpp(result); // constructing is inheritely no discard
+						case _: handleUnused(maybeExpr, result, true);
 					}
 				} else {
 					result = null;
