@@ -1005,6 +1005,17 @@ class Classes extends SubCompiler {
 			// Get expression to compile
 			final bodyExpr = f.expr;
 
+			final funcArgVars: Array<TVar> = [];
+			for(arg in getArguments(ctx)) {
+				if(arg.tvar != null) {
+					funcArgVars.push(arg.tvar);
+				}
+			}
+			final boxedArgPrologue = XComp.pushBoxedCaptureScope(bodyExpr, funcArgVars, field.pos);
+			if(boxedArgPrologue.length > 0) {
+				body.push(boxedArgPrologue.join("\n"));
+			}
+
 			// To be added back, see TODO below...
 			// if(ctx.isConstructor) {
 			// 	XComp.startTrackingThisFields();
@@ -1013,6 +1024,7 @@ class Classes extends SubCompiler {
 			XComp.pushTrackLines(useCallStack);
 			body.push(Main.compileClassFuncExpr(bodyExpr));
 			XComp.popTrackLines();
+			XComp.popBoxedCaptureScope();
 
 			// -----------------
 			// Use initialization list to set _order_id in constructor.

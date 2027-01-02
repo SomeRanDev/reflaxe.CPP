@@ -592,6 +592,22 @@ enum abstract Meta(String) from String to String {
 	var IgnoreIfExtended = ":ignoreIfExtended";
 
 	/**
+		@:captureByValue
+
+		Used on a local function / lambda expression to force capturing
+		free variables by value instead of auto-detecting capture mode.
+	**/
+	var CaptureByValue = ":captureByValue";
+
+	/**
+		@:captureByRef
+
+		Used on a local function / lambda expression to force `[&]`
+		capture-by-reference.
+	**/
+	var CaptureByRef = ":captureByRef";
+
+	/**
 		Internal metadata. Cannot be used directly
 		
 		Used with @:passConstTypeParam to mark KExpr classes to be overwritten.
