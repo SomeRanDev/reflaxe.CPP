@@ -181,7 +181,8 @@ class Expressions extends SubCompiler {
 			case TLocal(v): {
 				if(!topLevel) {
 					IComp.addIncludeFromMetaAccess(v.meta, compilingInHeader);
-					result = Main.compileVarName(v.name, expr);
+					final boxedName = getBoxedCaptureName(v.id);
+					result = boxedName != null ? ('(*$boxedName)') : Main.compileVarName(v.name, expr);
 				}
 			}
 			case TIdent(s): {
@@ -1105,6 +1106,223 @@ class Expressions extends SubCompiler {
 	var localFunctionStack: Array<String> = [];
 	var cachedOuterMutatedExpr: Null<TypedExpr> = null;
 	var cachedOuterMutatedIds: Map<Int, Bool> = [];
+	var boxedCaptureScopes: Array<Map<Int, String>> = [];
+	var boxedLambdaArgIds: Array<Map<Int, Bool>> = [];
+
+	function getBoxedCaptureName(varId: Int): Null<String> {
+		if(boxedCaptureScopes.length == 0) {
+			return null;
+		}
+		return boxedCaptureScopes[boxedCaptureScopes.length - 1].get(varId);
+	}
+
+	function isBoxedLambdaArg(varId: Int): Bool {
+		if(boxedLambdaArgIds.length == 0) {
+			return false;
+		}
+		return boxedLambdaArgIds[boxedLambdaArgIds.length - 1].exists(varId);
+	}
+
+	function canBoxCaptureVar(tvar: TVar): Bool {
+		#if cxx_smart_ptr_disabled
+		return false;
+		#else
+		if(!canCaptureVarByValue(tvar)) {
+			return false;
+		}
+		final t = Main.getTVarType(tvar);
+		if(t.isUnresolvedMonomorph() || t.isVoid()) {
+			return false;
+		}
+		return true;
+		#end
+	}
+
+	/**
+		Analyzes `bodyExpr` for mutable variables captured by any non-`@:captureByRef`
+		lambda and boxes them into `std::shared_ptr<T>` so escaping closures and
+		multiple sibling closures safely share mutable state without dangling references.
+
+		Returns prologue C++ lines to box any mutated captured function parameters.
+	**/
+	public function pushBoxedCaptureScope(bodyExpr: TypedExpr, funcArgVars: Array<TVar>, pos: Position): Array<String> {
+		final scope: Map<Int, String> = [];
+		final lambdaArgMap: Map<Int, Bool> = [];
+		final prologueLines: Array<String> = [];
+
+		#if !cxx_smart_ptr_disabled
+		final unboxableIds: Map<Int, Bool> = [];
+		final capturedVars: Map<Int, TVar> = [];
+		final selfRefLambdaVarIds: Map<Int, Bool> = [];
+		final allLambdaArgIds: Map<Int, Bool> = [];
+
+		function collectFreeVarsForLambda(tfunc: TFunc, explicitMode: LambdaCaptureMode, selfVarId: Null<Int>) {
+			if(explicitMode == ByRef || explicitMode == ByValue) {
+				return;
+			}
+			final ownedIds: Map<Int, Bool> = [];
+			for(arg in tfunc.args) {
+				ownedIds.set(arg.v.id, true);
+				allLambdaArgIds.set(arg.v.id, true);
+			}
+			final localCaptured: Array<TVar> = [];
+			var hasBareRawCpp = false;
+			function scan(e: TypedExpr) {
+				switch(e.expr) {
+					case TVar(v, _): ownedIds.set(v.id, true);
+					case TFor(v, _, _): ownedIds.set(v.id, true);
+					case TTry(_, catches): for(c in catches) ownedIds.set(c.v.id, true);
+					case TFunction(inner): for(arg in inner.args) ownedIds.set(arg.v.id, true);
+					case TLocal(v): {
+						if(!ownedIds.exists(v.id)) {
+							localCaptured.push(v);
+						}
+					}
+					case TCall({ expr: TIdent("__cpp__") }, el) if(el.length == 1): {
+						hasBareRawCpp = true;
+					}
+					case _:
+				}
+				haxe.macro.TypedExprTools.iter(e, scan);
+			}
+			scan(tfunc.expr);
+
+			if(hasBareRawCpp) {
+				return;
+			}
+			for(v in localCaptured) {
+				if(!capturedVars.exists(v.id)) {
+					capturedVars.set(v.id, v);
+				}
+				if(selfVarId != null && v.id == selfVarId) {
+					selfRefLambdaVarIds.set(v.id, true);
+				}
+			}
+		}
+
+		function scanFunctionBody(e: TypedExpr) {
+			switch(e.expr) {
+				case TFor(v, _, _): {
+					unboxableIds.set(v.id, true);
+				}
+				case TTry(_, catches): {
+					for(c in catches) {
+						unboxableIds.set(c.v.id, true);
+					}
+				}
+				case TMeta(_, _): {
+					final unwrapped = unwrapMetaExpr(e);
+					if(unwrapped != null) {
+						var isConstExpr = false;
+						var mode: LambdaCaptureMode = Auto;
+						for(m in unwrapped.meta) {
+							if(m.name == ":constexpr") isConstExpr = true;
+							else if(m.name == Meta.CaptureByValue) mode = ByValue;
+							else if(m.name == Meta.CaptureByRef) mode = ByRef;
+						}
+						switch(unwrapped.internalExpr.expr) {
+							case TVar(v, _) if(isConstExpr): {
+								unboxableIds.set(v.id, true);
+							}
+							case TFunction(tfunc): {
+								collectFreeVarsForLambda(tfunc, mode, null);
+								scanFunctionBody(tfunc.expr);
+								return;
+							}
+							case _:
+						}
+					}
+				}
+				case TVar(v, maybeExpr): {
+					if(maybeExpr != null) {
+						if(maybeExpr.isStaticCall("cxx.Syntax", "NoAssign", true) != null) {
+							unboxableIds.set(v.id, true);
+						}
+						switch(maybeExpr.expr) {
+							case TFunction(tfunc): {
+								collectFreeVarsForLambda(tfunc, Auto, v.id);
+								scanFunctionBody(tfunc.expr);
+								return;
+							}
+							case TMeta(_, _): {
+								final unwrapped = unwrapMetaExpr(maybeExpr);
+								if(unwrapped != null) {
+									switch(unwrapped.internalExpr.expr) {
+										case TFunction(tfunc): {
+											var mode: LambdaCaptureMode = Auto;
+											for(m in unwrapped.meta) {
+												if(m.name == Meta.CaptureByValue) mode = ByValue;
+												else if(m.name == Meta.CaptureByRef) mode = ByRef;
+											}
+											collectFreeVarsForLambda(tfunc, mode, v.id);
+											scanFunctionBody(tfunc.expr);
+											return;
+										}
+										case _:
+									}
+								}
+							}
+							case _:
+						}
+					}
+				}
+				case TFunction(tfunc): {
+					collectFreeVarsForLambda(tfunc, Auto, null);
+				}
+				case _:
+			}
+			haxe.macro.TypedExprTools.iter(e, scanFunctionBody);
+		}
+		scanFunctionBody(bodyExpr);
+
+		if(capturedVars.iterator().hasNext()) {
+			final mutatedIds = collectMutatedLocalIds(bodyExpr);
+			cachedOuterMutatedExpr = bodyExpr;
+			cachedOuterMutatedIds = mutatedIds;
+
+			final funcArgIds: Map<Int, Bool> = [];
+			for(argVar in funcArgVars) {
+				funcArgIds.set(argVar.id, true);
+			}
+
+			for(id => v in capturedVars) {
+				if(unboxableIds.exists(id)) continue;
+				if(!mutatedIds.exists(id) && !selfRefLambdaVarIds.exists(id)) continue;
+				if(!canBoxCaptureVar(v)) continue;
+
+				final baseName = Main.compileVarName(v.name, bodyExpr);
+				if(funcArgIds.exists(id)) {
+					final boxName = "_hx_cap_" + baseName;
+					scope.set(id, boxName);
+					final t = Main.getTVarType(v);
+					Main.onTypeEncountered(t, compilingInHeader, pos);
+					IComp.includeMMType(SharedPtr, compilingInHeader);
+					final typeCpp = TComp.compileType(t, pos);
+					prologueLines.push('${Compiler.SharedPtrClassCpp}<$typeCpp> $boxName = ${Compiler.SharedPtrMakeCpp}<$typeCpp>($baseName);');
+				} else if(allLambdaArgIds.exists(id)) {
+					final boxName = "_hx_cap_" + baseName;
+					scope.set(id, boxName);
+					lambdaArgMap.set(id, true);
+				} else {
+					scope.set(id, baseName);
+				}
+			}
+		}
+		#end
+
+		boxedCaptureScopes.push(scope);
+		boxedLambdaArgIds.push(lambdaArgMap);
+		return prologueLines;
+	}
+
+	public function popBoxedCaptureScope(): Void {
+		if(boxedCaptureScopes.length > 0) {
+			boxedCaptureScopes.pop();
+		}
+		if(boxedLambdaArgIds.length > 0) {
+			boxedLambdaArgIds.pop();
+		}
+	}
 
 	/**
 		Returns the root `TVar` of a chain of field/array/cast accesses, or `null`.
@@ -1260,6 +1478,11 @@ class Expressions extends SubCompiler {
 			captures.push("this");
 		}
 		for(v in capturedVars) {
+			final boxedName = getBoxedCaptureName(v.id);
+			if(boxedName != null) {
+				captures.push(boxedName);
+				continue;
+			}
 			final varName = Main.compileVarName(v.name, expr);
 			final isSelfRef = selfVarId != null && v.id == selfVarId;
 			final isMutated = lambdaMutatedIds.exists(v.id) || outerMutatedIds.exists(v.id);
@@ -1276,6 +1499,21 @@ class Expressions extends SubCompiler {
 		IComp.addInclude("functional", compilingInHeader, true);
 		final captureList = buildLambdaCaptureList(expr, tfunc, selfVarId, captureMode);
 		var result = "[" + captureList + "](" + tfunc.args.map(a -> Main.compileFunctionArgument(a, expr.pos, false, true)).join(", ") + ") mutable {\n";
+
+		// Box any lambda parameters that are captured and mutated by a nested lambda
+		for(arg in tfunc.args) {
+			if(isBoxedLambdaArg(arg.v.id)) {
+				final boxName = getBoxedCaptureName(arg.v.id);
+				if(boxName != null) {
+					final t = Main.getTVarType(arg.v);
+					Main.onTypeEncountered(t, compilingInHeader, expr.pos);
+					IComp.includeMMType(SharedPtr, compilingInHeader);
+					final typeCpp = TComp.compileType(t, expr.pos);
+					final origName = Main.compileVarName(arg.v.name, expr);
+					result += ('${Compiler.SharedPtrClassCpp}<$typeCpp> $boxName = ${Compiler.SharedPtrMakeCpp}<$typeCpp>($origName);').tab() + "\n";
+				}
+			}
+		}
 		
 		// Setup call stack tracking for local function
 		final localFuncName = name ?? "<unnamed>";
@@ -1321,6 +1559,53 @@ class Expressions extends SubCompiler {
 			"auto";
 		} else {
 			TComp.compileType(t, originalExpr.pos);
+		}
+
+		// Box mutable variables captured by closures into std::shared_ptr<T>
+		final boxedName = constexpr ? null : getBoxedCaptureName(tvar.id);
+		if(boxedName != null) {
+			IComp.includeMMType(SharedPtr, compilingInHeader);
+			final ptrType = '${Compiler.SharedPtrClassCpp}<$typeCpp>';
+			if(maybeExpr != null) {
+				final lambdaInfo: Null<{ tfunc: TFunc, mode: LambdaCaptureMode }> = switch(maybeExpr.expr) {
+					case TFunction(tfunc): { tfunc: tfunc, mode: Auto };
+					case TMeta(_, _): {
+						final unwrapped = unwrapMetaExpr(maybeExpr);
+						if(unwrapped != null) {
+							switch(unwrapped.internalExpr.expr) {
+								case TFunction(tfunc): {
+									var mode: LambdaCaptureMode = Auto;
+									for(m in unwrapped.meta) {
+										if(m.name == Meta.CaptureByValue) mode = ByValue;
+										else if(m.name == Meta.CaptureByRef) mode = ByRef;
+									}
+									{ tfunc: tfunc, mode: mode };
+								}
+								case _: null;
+							}
+						} else {
+							null;
+						}
+					}
+					case _: null;
+				}
+				if(lambdaInfo != null) {
+					final lambdaCpp = compileLocalFunction(tvar.name, originalExpr, lambdaInfo.tfunc, tvar.id, lambdaInfo.mode);
+					return '$ptrType $boxedName = ${Compiler.SharedPtrMakeCpp}<$typeCpp>();\n(*$boxedName) = $lambdaCpp';
+				}
+				final initCpp = compileExpressionForType(maybeExpr, t);
+				return '$ptrType $boxedName = ${Compiler.SharedPtrMakeCpp}<$typeCpp>($initCpp)';
+			} else if(t.isPtr()) {
+				return '$ptrType $boxedName = ${Compiler.SharedPtrMakeCpp}<$typeCpp>(${Compiler.PointerNullCpp})';
+			} else {
+				#if !cxx_dont_default_assign_numbers
+				final valString = t.getDefaultValue();
+				if(valString != null) {
+					return '$ptrType $boxedName = ${Compiler.SharedPtrMakeCpp}<$typeCpp>($valString)';
+				}
+				#end
+				return '$ptrType $boxedName = ${Compiler.SharedPtrMakeCpp}<$typeCpp>()';
+			}
 		}
 
 		// Generate attributes for the local variable
