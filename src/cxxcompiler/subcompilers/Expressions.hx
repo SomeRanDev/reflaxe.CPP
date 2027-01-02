@@ -1103,14 +1103,179 @@ class Expressions extends SubCompiler {
 		local function stack.
 	**/
 	var localFunctionStack: Array<String> = [];
+	var cachedOuterMutatedExpr: Null<TypedExpr> = null;
+	var cachedOuterMutatedIds: Map<Int, Bool> = [];
+
+	/**
+		Returns the root `TVar` of a chain of field/array/cast accesses, or `null`.
+	**/
+	function extractRootLocal(expr: TypedExpr): Null<TVar> {
+		return switch(expr.expr) {
+			case TLocal(v): v;
+			case TParenthesis(e) | TMeta(_, e) | TCast(e, _) | TField(e, _) | TArray(e, _): extractRootLocal(e);
+			case _: null;
+		}
+	}
+
+	/**
+		Collects IDs of local variables that are mutated (reassigned, incremented,
+		decremented, or mutated in place for value-type structs) within `root`.
+	**/
+	function collectMutatedLocalIds(root: TypedExpr): Map<Int, Bool> {
+		final mutated: Map<Int, Bool> = [];
+		function markTarget(target: TypedExpr) {
+			final unwrapped = target.unwrapParenthesis();
+			switch(unwrapped.expr) {
+				case TLocal(v): {
+					mutated.set(v.id, true);
+				}
+				case TField(_, _) | TArray(_, _): {
+					final rootVar = extractRootLocal(unwrapped);
+					if(rootVar != null) {
+						final rootType = Main.getTVarType(rootVar);
+						if(Types.getMemoryManagementTypeFromType(rootType) == Value) {
+							mutated.set(rootVar.id, true);
+						}
+					}
+				}
+				case _:
+			}
+		}
+		function visit(e: TypedExpr) {
+			switch(e.expr) {
+				case TBinop(OpAssign | OpAssignOp(_), lhs, _): {
+					markTarget(lhs);
+				}
+				case TUnop(OpIncrement | OpDecrement, _, target): {
+					markTarget(target);
+				}
+				case _:
+			}
+			haxe.macro.TypedExprTools.iter(e, visit);
+		}
+		visit(root);
+		return mutated;
+	}
+
+	/**
+		Returns `true` if `tvar` can safely be captured by value in a C++ lambda.
+	**/
+	function canCaptureVarByValue(tvar: TVar): Bool {
+		final t = Main.getTVarType(tvar);
+		if(Types.getMemoryManagementTypeFromType(t) == UniquePtr) {
+			return false;
+		}
+		if(t.isRefOrConstRef() && !t.isConstRef()) {
+			return false;
+		}
+		if(t.getMeta().maybeHas(":noCopy")) {
+			return false;
+		}
+		return true;
+	}
+
+	/**
+		Computes the C++ lambda capture clause for `tfunc`.
+
+		By default (`LambdaCaptureMode.Auto`), captures free variables explicitly:
+		- Immutable / non-reassigned locals, parameters, and shared-pointer handles are captured by value
+		  to avoid dangling stack references when a lambda outlives its creating scope.
+		- Locals mutated inside the lambda or enclosing function, recursive self-references, and
+		  non-copyable types (e.g. `UniquePtr`) are captured by reference to preserve Haxe semantics.
+		- `LambdaCaptureMode.ByValue` (`@:captureByValue`) forces capture-by-value for all copyable free variables.
+		- `LambdaCaptureMode.ByRef` (`@:captureByRef`) forces `[&]`.
+	**/
+	function buildLambdaCaptureList(expr: TypedExpr, tfunc: TFunc, selfVarId: Null<Int>, captureMode: LambdaCaptureMode): String {
+		if(compilingForTopLevel) {
+			return "";
+		}
+		if(captureMode == ByRef) {
+			return "&";
+		}
+
+		final ownedIds: Map<Int, Bool> = [];
+		for(arg in tfunc.args) {
+			ownedIds.set(arg.v.id, true);
+		}
+
+		final capturedVars: Array<TVar> = [];
+		final capturedVarIds: Map<Int, Bool> = [];
+		var capturesThis = false;
+		var hasBareRawCpp = false;
+
+		function scanFreeVars(e: TypedExpr) {
+			switch(e.expr) {
+				case TVar(v, _): {
+					ownedIds.set(v.id, true);
+				}
+				case TFor(v, _, _): {
+					ownedIds.set(v.id, true);
+				}
+				case TTry(_, catches): {
+					for(c in catches) {
+						ownedIds.set(c.v.id, true);
+					}
+				}
+				case TFunction(innerFunc): {
+					for(arg in innerFunc.args) {
+						ownedIds.set(arg.v.id, true);
+					}
+				}
+				case TLocal(v): {
+					if(!ownedIds.exists(v.id) && !capturedVarIds.exists(v.id)) {
+						capturedVarIds.set(v.id, true);
+						capturedVars.push(v);
+					}
+				}
+				case TConst(TThis | TSuper): {
+					capturesThis = true;
+				}
+				case TCall({ expr: TIdent("__cpp__") }, el) if(el.length == 1): {
+					hasBareRawCpp = true;
+				}
+				case _:
+			}
+			haxe.macro.TypedExprTools.iter(e, scanFreeVars);
+		}
+		scanFreeVars(tfunc.expr);
+
+		if(hasBareRawCpp) {
+			return captureMode == ByValue ? "=" : "&";
+		}
+
+		final lambdaMutatedIds: Map<Int, Bool> = captureMode == ByValue ? [] : collectMutatedLocalIds(tfunc.expr);
+		final outerExpr = CComp.currentFunction?.expr;
+		final outerMutatedIds: Map<Int, Bool> = if(captureMode != ByValue && outerExpr != null) {
+			if(cachedOuterMutatedExpr != outerExpr) {
+				cachedOuterMutatedExpr = outerExpr;
+				cachedOuterMutatedIds = collectMutatedLocalIds(outerExpr);
+			}
+			cachedOuterMutatedIds;
+		} else {
+			[];
+		}
+
+		final captures: Array<String> = [];
+		if(capturesThis) {
+			captures.push("this");
+		}
+		for(v in capturedVars) {
+			final varName = Main.compileVarName(v.name, expr);
+			final isSelfRef = selfVarId != null && v.id == selfVarId;
+			final isMutated = lambdaMutatedIds.exists(v.id) || outerMutatedIds.exists(v.id);
+			final byRef = isSelfRef || !canCaptureVarByValue(v) || (captureMode == Auto && isMutated);
+			captures.push(byRef ? ('&$varName') : varName);
+		}
+		return captures.join(", ");
+	}
 
 	/**
 		Compiles a `TFunction` `TypedExprDef`.
 	**/
-	function compileLocalFunction(name: Null<String>, expr: TypedExpr, tfunc: TFunc): String {
+	function compileLocalFunction(name: Null<String>, expr: TypedExpr, tfunc: TFunc, selfVarId: Null<Int> = null, captureMode: LambdaCaptureMode = Auto): String {
 		IComp.addInclude("functional", compilingInHeader, true);
-		final captureType = compilingForTopLevel ? "" : "&";
-		var result = "[" + captureType + "](" + tfunc.args.map(a -> Main.compileFunctionArgument(a, expr.pos, false, true)).join(", ") + ") mutable {\n";
+		final captureList = buildLambdaCaptureList(expr, tfunc, selfVarId, captureMode);
+		var result = "[" + captureList + "](" + tfunc.args.map(a -> Main.compileFunctionArgument(a, expr.pos, false, true)).join(", ") + ") mutable {\n";
 		
 		// Setup call stack tracking for local function
 		final localFuncName = name ?? "<unnamed>";
@@ -1180,7 +1345,25 @@ class Expressions extends SubCompiler {
 					}
 				}
 				case TFunction(tfunc): {
-					" = " + compileLocalFunction(tvar.name, originalExpr, tfunc);
+					" = " + compileLocalFunction(tvar.name, originalExpr, tfunc, tvar.id);
+				}
+				case TMeta(_, _): {
+					final unwrapped = unwrapMetaExpr(maybeExpr);
+					if(unwrapped != null) {
+						switch(unwrapped.internalExpr.expr) {
+							case TFunction(tfunc): {
+								var mode: LambdaCaptureMode = Auto;
+								for(m in unwrapped.meta) {
+									if(m.name == Meta.CaptureByValue) mode = ByValue;
+									else if(m.name == Meta.CaptureByRef) mode = ByRef;
+								}
+								" = " + compileLocalFunction(tvar.name, originalExpr, tfunc, tvar.id, mode);
+							}
+							case _: " = " + compileExpressionForType(maybeExpr, t);
+						}
+					} else {
+						" = " + compileExpressionForType(maybeExpr, t);
+					}
 				}
 				case _: {
 					" = " + compileExpressionForType(maybeExpr, t);
@@ -1988,6 +2171,18 @@ class Expressions extends SubCompiler {
 					case _: metaEntry.pos.makeError(ConstExprMetaInvalidUse);
 				}
 			}
+			case ":captureByValue" /* Meta.CaptureByValue */: {
+				switch(internalExpr.expr) {
+					case TFunction(tfunc): compileLocalFunction(null, internalExpr, tfunc, null, ByValue);
+					case _: null;
+				}
+			}
+			case ":captureByRef" /* Meta.CaptureByRef */: {
+				switch(internalExpr.expr) {
+					case TFunction(tfunc): compileLocalFunction(null, internalExpr, tfunc, null, ByRef);
+					case _: null;
+				}
+			}
 			case ":cstr": {
 				switch(internalExpr.expr) {
 					case TConst(TString(s)): stringToLiteralCpp(s);
@@ -2191,6 +2386,12 @@ class Expressions extends SubCompiler {
 			null;
 		}
 	}
+}
+
+enum LambdaCaptureMode {
+	Auto;
+	ByValue;
+	ByRef;
 }
 
 #end
