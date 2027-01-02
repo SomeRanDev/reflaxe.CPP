@@ -916,6 +916,24 @@ class Expressions extends SubCompiler {
 			return cpp;
 		}
 
+		// C++ `%` does not support floating-point operands; use `std::fmod` from <cmath>.
+		final isModAssign = op.isAssignOp(OpMod);
+		if(isModAssign || op == OpMod) {
+			final t1 = Main.getExprType(e1).unwrapNullTypeOrSelf();
+			final t2 = Main.getExprType(e2).unwrapNullTypeOrSelf();
+			if(t1.isCppNumberType() && t2.isCppNumberType() && (t1.isFloatType() || t2.isFloatType())) {
+				IComp.addInclude("cmath", compilingInHeader, true);
+				var fmodCpp = 'std::fmod($cppExpr1, $cppExpr2)';
+				if(isModAssign) {
+					if(t1.getNumberTypeSize() == 32 && (!t2.isFloatType() || t2.getNumberTypeSize() > 32)) {
+						fmodCpp = 'static_cast<float>($fmodCpp)';
+					}
+					return '$cppExpr1 = $fmodCpp';
+				}
+				return fmodCpp;
+			}
+		}
+
 		// Check if one of the numbers should be casted.
 		// Certain C++ warnings require both numbers to be the same.
 		if(!Define.DontCastNumComp.defined()) {
