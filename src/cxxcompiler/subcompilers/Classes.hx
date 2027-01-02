@@ -1200,12 +1200,25 @@ class Classes extends SubCompiler {
 	}
 
 	/**
+		Returns `true` if `ctx` can already be called with zero arguments in C++
+		(either zero parameters or every parameter has a C++ default value).
+	**/
+	function isAlreadyDefaultConstructible(ctx: FunctionCompileContext): Bool {
+		for(arg in getArguments(ctx)) {
+			if(arg.getName() == "_" || arg.isFrontOptional() || arg.expr == null) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
 		Generates the default (zero-argument) constructor.
 		
 		This is added using the `@:defaultConstructor` on a class.
 	**/
 	function generateDefaultConstructor(ctx: FunctionCompileContext, topLevel: Bool) {
-		if(hasExtraDefaultConstructor()) {
+		if(hasExtraDefaultConstructor() && !isAlreadyDefaultConstructible(ctx)) {
 			if(topLevel) throw "Impossible"; // Constructors should never be top level
 
 			final superCall = Main.superTypeName != null ? ': ${Main.superTypeName}()' : "";
