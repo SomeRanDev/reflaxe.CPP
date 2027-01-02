@@ -988,6 +988,15 @@ class Expressions extends SubCompiler {
 			}
 		}
 
+		// Haxe `/` (OpDiv) always performs floating-point division even when both operands are integers.
+		if(op == OpDiv) {
+			final t1 = Main.getExprType(e1).unwrapNullTypeOrSelf();
+			final t2 = Main.getExprType(e2).unwrapNullTypeOrSelf();
+			if(t1.isCppNumberType() && !t1.isFloatType() && t2.isCppNumberType() && !t2.isFloatType()) {
+				cppExpr1 = 'static_cast<double>($cppExpr1)';
+			}
+		}
+
 		// Check if we need parenthesis. Used to fix some C++ warnings.
 		// https://learn.microsoft.com/en-us/cpp/error-messages/compiler-warnings/compiler-warning-level-3-c4554
 		{
